@@ -348,3 +348,5 @@ Phase 3 — Business (Future):
 4. Groq models deprecate fast — Always check https://console.groq.com/docs/deprecations before hardcoding model names.
 5. Vision always uses Qwen — capture_screen has its own isolated API call. Never route through Ollama.
 6. This is a real product vision — Treat it like a startup's production codebase, not a demo.
+
+working on new features
