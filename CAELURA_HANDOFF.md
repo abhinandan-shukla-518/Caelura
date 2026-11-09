@@ -349,4 +349,4 @@ Phase 3 — Business (Future):
 5. Vision always uses Qwen — capture_screen has its own isolated API call. Never route through Ollama.
 6. This is a real product vision — Treat it like a startup's production codebase, not a demo.
 
-working on new features
+working on new features 2
