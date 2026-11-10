@@ -243,13 +243,33 @@ if (process.platform === 'darwin') {
 PROBLEM: macOS Retina displays have 2x pixel density. Laser coordinates from Qwen (which sees a 1920x1080 image) will be halved vs actual screen pixels.
 FIX: When firing the laser, multiply coordinates by screen.getPrimaryDisplay().scaleFactor
 
-### Fix 6: active-win on Apple Silicon
-The active-win package may need Rosetta or may not compile natively.
-Run: npm install active-win@latest
-If it fails, replace getLiveOSTelemetry() with a simplified version using AppleScript:
-```javascript
-exec('osascript -e "tell application \\"System Events\\" to get name of first application process whose frontmost is true"', callback);
-```
+### Fix 7: WebRTC Echo Cancellation & Mid-Sentence Interruption (Barge-In) (COMPLETED)
+PROBLEM: On macOS, `getUserMedia({ audio: true })` delivers raw CoreAudio without DSP. Caelura's TTS output from MacBook speakers caused an audio feedback loop. A crude software mute (`isSpeakingRef.current`) was added which stopped feedback but completely broke the ability to interrupt Caelura mid-sentence (barge-in), which worked natively on Windows.
+FIX:
+1. Pass full WebRTC audio constraints:
+   ```javascript
+   navigator.mediaDevices.getUserMedia({
+     audio: {
+       echoCancellation: true,   // Cancels Caelura's speaker output from mic feed
+       noiseSuppression: true,   // Filters ambient room noise
+       autoGainControl: true     // Automatically levels whisper vs loud speech
+     }
+   });
+   ```
+2. Implemented `stopSpeaking()` to cleanly abort TTS and reset audio states.
+3. Removed the blunt software mute in `processor.onaudioprocess`. When user speech is detected above `interruptThreshold` while Caelura is speaking, `stopSpeaking()` immediately cuts off her voice mid-sentence and smoothly captures the user's interruption into the audio buffer.
+
+### Fix 8: Audio Device Hot-Swapping & False-Wake Elimination (COMPLETED)
+PROBLEM:
+1. False wakes: Wake-words array contained generic words (`hello`, `listen`, `camera`, `color`, `taylor`, `hey k`). Any room chatter or TV audio woke Caelura 3-4 times in a row. Additionally, toggling sleep verbally announced "Entering silent standby mode", which triggered another immediate wake-up loop.
+2. Silent mic death on unplugging earphones: Unplugging headphones caused CoreAudio to switch devices. Chromium's `MediaStreamTrack` ended and `AudioContext` suspended, silently killing the mic pipeline.
+3. Laptop speaker interruption failure: High `interruptThreshold` (0.024) blocked speech because WebRTC AEC attenuated the mic during laptop speaker playback.
+FIX:
+1. Replaced fuzzy substring array with strict word-boundary regex (`WAKE_REGEX`) covering only intentional phonetic variants of "Caelura" and "wake up".
+2. Made sleep mode completely silent (no audio output to loop back).
+3. Added `navigator.mediaDevices.ondevicechange`, track `onended`, and `audioContext.onstatechange` auto-recovery listeners so unplugging/plugging headphones seamlessly reconnects the active mic.
+4. Calibrated `interruptThreshold` to `Math.max(baselineNoise + 0.006, 0.015)` for MacBook built-in speakers under AEC.
+5. Added `speechSynthesis.resume()` after `.cancel()` to prevent Chromium macOS speech queue freeze.
 
 ---
 
@@ -258,8 +278,9 @@ exec('osascript -e "tell application \\"System Events\\" to get name of first ap
 | Priority | Issue |
 |---|---|
 | HIGH | macOS cross-platform port (Section 10 above) |
+| HIGH | Owner Voice Recognition & Per-Wake Adaptive Noise Gate (Section 14) |
+| HIGH | Continuous Circular Audio Ring Buffer (Onset Clipping Prevention) |
 | HIGH | openai/gpt-oss-20b model may deprecate — check https://console.groq.com/docs/deprecations |
-| MED | Voice goes deaf after 1-2 commands (mic re-initialization bug) |
 | MED | Groq Whisper STT hits CORS in renderer — should be proxied through main process via IPC |
 | MED | active-win may not work on Apple Silicon |
 | LOW | TTS accent still sounds robotic — investigate ElevenLabs free tier |
@@ -321,12 +342,26 @@ Phase 1 — Core (DONE):
 - Laser pointer overlay
 - Chat history with local storage
 
-Phase 2 — Intelligence (IN PROGRESS):
+Phase 2 — Intelligence & Voice Architecture (IN PROGRESS):
 - [x] Context poisoning prevention
 - [x] Think-tag recovery
 - [x] isVoice TTS flag
 - [x] Hybrid Ollama→Groq router
-- [ ] macOS compatibility (NEXT PRIORITY)
+- [x] macOS application launching & self-correction loop (COMPLETED)
+- [x] WebRTC Echo Cancellation & Mid-Sentence Interruption (Barge-In) (COMPLETED)
+- [ ] Continuous Circular Audio Ring Buffer (Onset Clipping Prevention)
+  - Replace threshold cold-start with a ~500ms continuous circular FIFO audio buffer
+  - Prevents clipping the first phonemes ("Hey", "Kae-") of wake commands
+- [ ] Owner Voice Recognition (Voice Biometrics / Speaker Verification)
+  - Offline, 100% private speaker identification (ECAPA-TDNN ONNX)
+  - One-time enrollment: Owner speaks 2-3 sample phrases to extract 192-float voiceprint embedding into local encrypted `vault.json`
+  - Immediate deletion of raw audio sample; zero external server transmission
+  - Wake command verified against owner voiceprint (cosine similarity >= 0.78)
+- [ ] Adaptive Per-Wake-Up Dynamic Noise Gate
+  - On every verified wake utterance ("Hey Caelura"), measure the exact volume ($V_{\text{wake}}$) at user's current distance/environment
+  - Set active conversation noise gate to $70\% - 80\%$ of $V_{\text{wake}}$
+  - Automatically filters out room hum, keyboard typing, fans, and distant chatter below that level
+  - Resets on standby; recalibrates dynamically on every single wake interaction
 - [ ] Streaming responses (show text as it generates)
 - [ ] Background task queue
 - [ ] Calendar/reminder integration

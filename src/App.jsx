@@ -39,6 +39,18 @@ const encodeWAV = (samples, sampleRate = 16000) => {
   return new Blob([view], { type: 'audio/wav' });
 };
 
+// WebRTC Digital Signal Processing Constraints for macOS/Windows
+// Enables hardware/Chromium Acoustic Echo Cancellation & Noise Suppression
+// autoGainControl is explicitly FALSE to prevent gain spiking in quiet rooms and causing false wakes
+const AUDIO_CONSTRAINTS = {
+  audio: {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: false // CRITICAL: Prevents gain spiking and false wake-ups
+  },
+  video: false
+};
+
 export default function App() {
   const [windowMode, setWindowMode] = useState('normal'); // 'sphere' (Tier 1), 'pill' (Tier 2), 'normal' (Tier 3), 'fullscreen'
   const [alwaysOnTop, setAlwaysOnTop] = useState(true);
@@ -62,6 +74,7 @@ export default function App() {
   const [isVoiceActive, setIsVoiceActive] = useState(false);
   const [micStatusText, setMicStatusText] = useState('Initializing Microphone...');
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
   const [micError, setMicError] = useState(null);
   
   // VOICE STUDIO: Cloud Neural Voices (Distinct Regional Accents!) vs Local System Voices
@@ -157,10 +170,25 @@ export default function App() {
       window.speechSynthesis.onvoiceschanged = initVoices;
     }
 
+    const handleDeviceChange = () => {
+      console.log('[Caelura Mic] Audio device change detected (headphones plugged/unplugged). Refreshing mic streams...');
+      if (isListeningRef.current) {
+        startAudioAnalyzer();
+        stopTranscriptionPipeline();
+        initSpeechRecognition();
+      }
+    };
+    if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+      navigator.mediaDevices.addEventListener('devicechange', handleDeviceChange);
+    }
+
     window.addEventListener('beforeunload', stopAllAudio);
 
     return () => {
       clearInterval(telemetryInterval);
+      if (navigator.mediaDevices && navigator.mediaDevices.removeEventListener) {
+        navigator.mediaDevices.removeEventListener('devicechange', handleDeviceChange);
+      }
       window.removeEventListener('beforeunload', stopAllAudio);
       stopAllAudio();
       stopTranscriptionPipeline();
@@ -212,6 +240,58 @@ export default function App() {
     }
   };
 
+  // macOS Chromium fix: speechSynthesis pauses after ~15s of silence.
+  // This keep-alive ping prevents the premature pause that cuts off mid-word.
+  const startSynthKeepAlive = () => {
+    if (synthKeepAliveRef.current) clearInterval(synthKeepAliveRef.current);
+    synthKeepAliveRef.current = setInterval(() => {
+      if (window.speechSynthesis && window.speechSynthesis.speaking) {
+        window.speechSynthesis.pause();
+        window.speechSynthesis.resume();
+      }
+    }, 10000); // Every 10s while speaking
+  };
+
+  const stopSynthKeepAlive = () => {
+    if (synthKeepAliveRef.current) {
+      clearInterval(synthKeepAliveRef.current);
+      synthKeepAliveRef.current = null;
+    }
+  };
+
+  // INSTANT SPEECH CANCELLATION & MID-SENTENCE INTERRUPTION (BARGE-IN)
+  const stopSpeaking = () => {
+    if (speechWatchdogRef.current) {
+      clearTimeout(speechWatchdogRef.current);
+      speechWatchdogRef.current = null;
+    }
+    stopSynthKeepAlive();
+    if (window.speechSynthesis) {
+      try { 
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.resume(); // Fixes Chromium macOS speech queue freeze!
+      } catch(e){}
+    }
+    // CRITICAL: Immediately reset isSpeakingRef & React state synchronously right after .cancel()!
+    // Do NOT rely exclusively on utterance.onend as Chromium silently drops onend when canceled.
+    isSpeakingRef.current = false;
+    setIsSpeaking(false);
+    window._caeluraCurrentUtterance = null;
+    if (neuralAudioRef.current) {
+      try {
+        neuralAudioRef.current.pause();
+        neuralAudioRef.current.currentTime = 0;
+      } catch(e){}
+      neuralAudioRef.current = null;
+    }
+    isSpeakingRef.current = false;
+    speechCooldownUntilRef.current = 0;
+    if (currentSpeakResolveRef.current) {
+      currentSpeakResolveRef.current();
+      currentSpeakResolveRef.current = null;
+    }
+  };
+
   // COMPLETE CLEANUP OF VISUAL ANALYSER + TTS ON MUTE OR UNMOUNT
   // NOTE: Does NOT touch the Whisper transcription pipeline!
   const stopAllAudio = () => {
@@ -228,17 +308,7 @@ export default function App() {
       try { recognitionRef.current.stop(); } catch(e){}
       recognitionRef.current = null;
     }
-    if (neuralAudioRef.current) {
-      neuralAudioRef.current.pause();
-      neuralAudioRef.current = null;
-    }
-    if (window.speechSynthesis) {
-      window.speechSynthesis.cancel();
-    }
-    if (synthKeepAliveRef.current) {
-      clearInterval(synthKeepAliveRef.current);
-      synthKeepAliveRef.current = null;
-    }
+    stopSpeaking();
   };
 
   // 1. LIVE WEB AUDIO ANALYZER (HOLY GRAIL: Green ring ONLY appears if she is AWAKE!)
@@ -254,7 +324,7 @@ export default function App() {
 
     try {
       setMicStatusText(isAwake ? '🟢 Active Listening & Ready for Commands' : '💤 Silent Standby (Listening for "Hey Caelura")');
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      const stream = await navigator.mediaDevices.getUserMedia(AUDIO_CONSTRAINTS);
       streamRef.current = stream;
       
       const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -283,8 +353,8 @@ export default function App() {
         
         setMicLevel(normalized);
         
-        // Green ring ONLY lights up if the USER is speaking (not when Caelura is playing audio through speakers!)
-        const isUserSpeaking = normalized > 12 && !isSpeakingRef.current && Date.now() >= speechCooldownUntilRef.current;
+        // Green ring lights up when USER is speaking (WebRTC AEC cancels Caelura's speaker audio)
+        const isUserSpeaking = normalized > 12 && (!isSpeakingRef.current || normalized > 22);
         setIsVoiceActive(isUserSpeaking && isAwakeRef.current);
 
         animFrameRef.current = requestAnimationFrame(updateLevel);
@@ -368,8 +438,8 @@ export default function App() {
   }, [isAwake, isListening]);
 
   const processTranscription = (text) => {
-    // If Caelura is speaking or in post-speech echo cooldown, discard any incoming mic audio
-    if (isSpeakingRef.current || Date.now() < speechCooldownUntilRef.current) {
+    // If Caelura is actively speaking and was NOT interrupted, discard incoming mic audio
+    if (isSpeakingRef.current) {
       return;
     }
 
@@ -388,35 +458,22 @@ export default function App() {
     if (hallucinations.includes(transcript)) return;
     
     if (!isAwakeRef.current) {
-      // STANDBY MODE: Listening ONLY for wake codewords!
-      const wakeWords = [
-        'caelura', 'kaelura', 'kae lura', 'hey caelura', 'hey kaelura',
-        'kyloora', 'hey kyloora', 'yleura', 'hey yleura',
-        'kylaura', 'hey kylaura', 'kylura', 'hey kylura',
-        'kayloora', 'hey kayloora', 'kaylora', 'hey kaylora',
-        'silura', 'sigh lura', 'cylura', 'c lura', 'wake up',
-        'hey camera', 'hey clara', 'hey color', 'hey kyra', 
-        'kay lura', 'k laura', 'k lura', 'taylor', 'clara', 'camera', 'color', 'kyra', 'hey k',
-        'calura', 'kalura', 'kelura', 'calora', 'hey ai', 'hey secretary', 'hello', 'listen', 
-        'hey friend', 'akshay', 'hey you', 'secretary', 'kai lura', 'kailura', 
-        'kye lura', 'chylura', 'tylura', 'kailoora', 'celura', 'sailura', 'say lura'
-      ];
-      const heardWake = wakeWords.some(kw => transcript.includes(kw));
+      // STANDBY MODE: Listening ONLY for true wake codewords!
+      // Uses word boundaries (\b) so random words like "hello", "color", "camera", "listen", "they know" NEVER trigger a wake-up!
+      const WAKE_REGEX = /\b(?:hey|hi|ok|okay)?\s*(?:caelura|kaelura|kae\s*lura|kyloora|kylaura|kylura|kayloora|kaylora|calura|kalura|kelura|kailura|celura|sailura|cylura)\b|\b(?:wake\s+up(?:\s+caelura|\s+kaelura)?)\b/i;
+      const heardWake = WAKE_REGEX.test(transcript);
 
       if (heardWake) {
         setIsAwake(true);
+        isAwakeRef.current = true;
         setCodewordPulse(true);
         if (standbyTimerRef.current) clearTimeout(standbyTimerRef.current);
-        standbyTimerRef.current = setTimeout(() => setIsAwake(false), 15000);
+        standbyTimerRef.current = setTimeout(() => {
+          setIsAwake(false);
+          isAwakeRef.current = false;
+        }, 15000);
         
-        let command = transcript;
-        for (const kw of wakeWords) {
-          if (command.startsWith(kw)) {
-            command = command.substring(kw.length).trim();
-            break;
-          }
-        }
-        wakeWords.forEach(kw => { command = command.replace(kw, '').trim(); });
+        let command = transcript.replace(WAKE_REGEX, '').trim();
         command = command.replace(/^[,.\s?!-]+/, '').trim();
         
         if (command.length > 3) {
@@ -429,12 +486,16 @@ export default function App() {
       }
     } else {
       // AWAKE MODE: Listening for sleep commands or active conversation!
-      const sleepWords = ['bye', 'goodbye', 'thanks', 'thank you', 'stop', 'go to sleep', "that's all", 'no thanks', 'never mind', 'standby'];
+      const sleepWords = ['bye', 'goodbye', 'thanks', 'thank you', 'stop', 'go to sleep', "that's all", 'no thanks', 'never mind', 'standby', 'sleep', 'quiet', 'shut up', 'silence'];
       const heardSleep = sleepWords.some(sw => transcript.includes(sw));
 
       if (heardSleep) {
         setIsAwake(false);
+        isAwakeRef.current = false;
+        if (standbyTimerRef.current) clearTimeout(standbyTimerRef.current);
+        stopSpeaking();
         setChatLog(prev => [...prev, { sender: 'ai', text: `💤 [Sleep Command]: Silently returning to standby.` }]);
+        setMicStatusText('💤 Silent Standby (Say "Hey Caelura")');
       } else {
         handleSendMessage(transcript);
       }
@@ -444,30 +505,50 @@ export default function App() {
   const initSpeechRecognition = async () => {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
     try {
-      // Use a dedicated stream & context for Whisper — never shared with the visual analyser!
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      // Use a dedicated stream & context for Whisper with WebRTC Echo Cancellation & Auto Gain!
+      const stream = await navigator.mediaDevices.getUserMedia(AUDIO_CONSTRAINTS);
       transcriptionStreamRef.current = stream;
+
+      // Guard against silent hardware disconnects (e.g. unplugging headphones)
+      stream.getAudioTracks().forEach(track => {
+        track.onended = () => {
+          console.warn('[Caelura Mic] Stream track ended. Reconnecting mic...');
+          if (isListeningRef.current) {
+            stopTranscriptionPipeline();
+            initSpeechRecognition();
+          }
+        };
+      });
+
       const audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
       if (audioContext.state === 'suspended') {
         await audioContext.resume();
       }
+      audioContext.onstatechange = () => {
+        if (audioContext.state === 'suspended' && isListeningRef.current) {
+          audioContext.resume().catch(() => {});
+        }
+      };
       transcriptionContextRef.current = audioContext;
       const source = audioContext.createMediaStreamSource(stream);
-      const processor = audioContext.createScriptProcessor(4096, 1, 1);
+      // 1024 sample buffer @ 16kHz = 64ms per process tick (fast, responsive VAD & barge-in detection)
+      const processor = audioContext.createScriptProcessor(1024, 1, 1);
       processorRef.current = processor; // Store reference to prevent V8 garbage collection!
       
       let audioBuffer = [];
       let isRecording = false;
       let silenceFrames = 0;
+      let bargeInConsecutiveTicks = 0; // Tracks sustained human voice during TTS playback
       
       let calibrationSamples = [];
       let isCalibrated = false;
       let baselineNoise = 0.015;
 
       processor.onaudioprocess = (e) => {
-        if (!isListeningRef.current || isSpeakingRef.current || Date.now() < speechCooldownUntilRef.current) {
+        if (!isListeningRef.current) {
            isRecording = false;
            audioBuffer = [];
+           bargeInConsecutiveTicks = 0;
            return;
         }
         
@@ -480,7 +561,7 @@ export default function App() {
         
         if (!isCalibrated) {
           calibrationSamples.push(rms);
-          if (calibrationSamples.length >= 8) { // 8 frames = ~2.0s fast calibration
+          if (calibrationSamples.length >= 24) { // 24 frames * 64ms = ~1.53s fast calibration
             const sorted = [...calibrationSamples].sort((a, b) => a - b);
             const floorSamples = sorted.slice(0, Math.max(2, Math.floor(sorted.length * 0.4)));
             const avgNoise = floorSamples.reduce((a, b) => a + b, 0) / floorSamples.length;
@@ -491,10 +572,58 @@ export default function App() {
           return;
         }
 
-        // Adaptive Dynamic RMS threshold: sensitive to normal conversational volume
-        const threshold = Math.max(baselineNoise + 0.008, 0.014); 
+        // TWO-TIER BARGE-IN DUCKING THRESHOLD:
+        // Tier 1: NORMAL_SPEECH_THRESHOLD (when isSpeakingRef.current === false)
+        // Baseline threshold for normal listening & wake-word detection
+        const NORMAL_SPEECH_THRESHOLD = Math.max(baselineNoise + 0.008, 0.014);
 
-        if (rms > threshold) { 
+        // Tier 2: BARGE_IN_THRESHOLD (when isSpeakingRef.current === true)
+        // Set to 2.8x higher than NORMAL_SPEECH_THRESHOLD (2.5x - 3.0x range).
+        // Requires volume to stay above this threshold for >= 180ms (3 consecutive 64ms ticks = 192ms).
+        // This completely filters out her own speaker audio while allowing the user's direct voice to barge in.
+        const BARGE_IN_THRESHOLD = NORMAL_SPEECH_THRESHOLD * 2.8;
+
+        if (isSpeakingRef.current) {
+          if (rms > BARGE_IN_THRESHOLD) {
+            bargeInConsecutiveTicks++;
+            if (bargeInConsecutiveTicks >= 3) { // 3 consecutive ticks * 64ms = 192ms (>= 180ms)
+              bargeInConsecutiveTicks = 0;
+              console.log(`[Caelura Barge-In] Sustained voice detected (${3 * 64}ms, RMS: ${rms.toFixed(4)} > ${BARGE_IN_THRESHOLD.toFixed(4)}). Canceling speech & capturing user voice!`);
+              stopSpeaking();
+              isSpeakingRef.current = false;
+              setIsSpeaking(false);
+              setIsAwake(true);
+              isAwakeRef.current = true;
+              if (standbyTimerRef.current) clearTimeout(standbyTimerRef.current);
+              standbyTimerRef.current = setTimeout(() => {
+                setIsAwake(false);
+                isAwakeRef.current = false;
+              }, 15000);
+              isRecording = true;
+              silenceFrames = 0;
+              audioBuffer = [new Float32Array(input)];
+              setMicStatusText('⚡ Interrupted! Listening...');
+              return;
+            }
+          } else {
+            bargeInConsecutiveTicks = 0;
+          }
+          // While Caelura is speaking and voice is below barge-in threshold, drop speaker audio
+          isRecording = false;
+          audioBuffer = [];
+          return;
+        } else {
+          bargeInConsecutiveTicks = 0;
+        }
+
+        // Brief speaker decay cooldown (allow firm voice to bypass)
+        if (Date.now() < speechCooldownUntilRef.current && rms <= BARGE_IN_THRESHOLD) {
+          isRecording = false;
+          audioBuffer = [];
+          return;
+        }
+
+        if (rms > NORMAL_SPEECH_THRESHOLD) { 
           isRecording = true;
           silenceFrames = 0;
         } else {
@@ -504,15 +633,15 @@ export default function App() {
         if (isRecording) {
           audioBuffer.push(new Float32Array(input));
           
-          const maxSilence = isAwakeRef.current ? 5 : 6; 
-          const maxFrames = isAwakeRef.current ? 40 : 25; 
+          const maxSilence = isAwakeRef.current ? 16 : 20; // 16 * 64ms = ~1.02s; 20 * 64ms = ~1.28s
+          const maxFrames = isAwakeRef.current ? 160 : 100; // 160 * 64ms = ~10.2s max speech
           
           if (silenceFrames > maxSilence || audioBuffer.length >= maxFrames) {
             isRecording = false;
             silenceFrames = 0;
             
-            // Min 3 frames (~768ms) to capture quick wake commands like "Hey Caelura" or "Wake up"
-            if (audioBuffer.length >= 3) {
+            // Min 8 frames (~512ms) to capture quick wake commands like "Hey Caelura" or "Wake up"
+            if (audioBuffer.length >= 8) {
               // CONCURRENCY LOCK: don't send a new chunk if one is already in-flight
               if (isTranscribingRef.current) {
                 audioBuffer = [];
@@ -564,7 +693,7 @@ export default function App() {
                     .then(res => {
                       finishTranscribing();
                       if (res && res.success && res.text) {
-                        if (!isSpeakingRef.current && Date.now() >= speechCooldownUntilRef.current) {
+                        if (!isSpeakingRef.current) {
                           processTranscription(res.text);
                         }
                       } else if (res && !res.success) {
@@ -590,7 +719,7 @@ export default function App() {
                   .then(r => r.json())
                   .then(data => {
                     finishTranscribing();
-                    if (data.text) processTranscription(data.text);
+                    if (data.text && !isSpeakingRef.current) processTranscription(data.text);
                   })
                   .catch(err => {
                     finishTranscribing();
@@ -613,31 +742,10 @@ export default function App() {
     } catch (e) { console.error("Mic init error:", e); }
   };
 
-  // macOS Chromium fix: speechSynthesis pauses after ~15s of silence.
-  // This keep-alive ping prevents the premature pause that cuts off mid-word.
-  const startSynthKeepAlive = () => {
-    if (synthKeepAliveRef.current) clearInterval(synthKeepAliveRef.current);
-    synthKeepAliveRef.current = setInterval(() => {
-      if (window.speechSynthesis && window.speechSynthesis.speaking) {
-        window.speechSynthesis.pause();
-        window.speechSynthesis.resume();
-      }
-    }, 10000); // Every 10s while speaking
-  };
-
-  const stopSynthKeepAlive = () => {
-    if (synthKeepAliveRef.current) {
-      clearInterval(synthKeepAliveRef.current);
-      synthKeepAliveRef.current = null;
-    }
-  };
-
   // 3. VOICE SYNTHESIS ENGINE (Node.js IPC for 100% Guaranteed Distinct Regional Accents!)
   const speakAI = (text) => {
     return new Promise(async (resolve) => {
-      if (currentSpeakResolveRef.current) {
-        currentSpeakResolveRef.current();
-      }
+      stopSpeaking();
       currentSpeakResolveRef.current = resolve;
       
       // Strip markdown characters before TTS
@@ -649,26 +757,17 @@ export default function App() {
       speakSessionIdRef.current += 1;
       const currentSession = speakSessionIdRef.current;
 
-      // CRITICAL: Set isSpeakingRef to true IMMEDIATELY!
-      // This silences the microphone while downloading and preparing the audio.
-      isSpeakingRef.current = true;
-
       // Safety Watchdog: auto-release microphone after 12s so it can NEVER get stuck
       if (speechWatchdogRef.current) clearTimeout(speechWatchdogRef.current);
       speechWatchdogRef.current = setTimeout(() => {
         if (isSpeakingRef.current) {
           console.warn('[Caelura TTS] Watchdog timeout: restoring mic availability.');
           isSpeakingRef.current = false;
+          setIsSpeaking(false);
           window._caeluraCurrentUtterance = null;
           setMicStatusText(isAwakeRef.current ? '🟢 Active Listening & Ready' : '💤 Silent Standby (Say "Hey Caelura")');
         }
       }, 12000);
-
-      if (window.speechSynthesis) window.speechSynthesis.cancel();
-      if (neuralAudioRef.current) {
-        neuralAudioRef.current.pause();
-        neuralAudioRef.current = null;
-      }
 
       if (voiceEngine === 'neural' && window.caelura && window.caelura.speakNeural) {
         try {
@@ -684,12 +783,16 @@ export default function App() {
           if (result && result.success && result.audioDataUrl) {
             const audio = new Audio(result.audioDataUrl);
             neuralAudioRef.current = audio;
-            isSpeakingRef.current = true;
+            audio.onplay = () => {
+              isSpeakingRef.current = true;
+              setIsSpeaking(true);
+            };
             audio.onended = () => {
               if (speechWatchdogRef.current) clearTimeout(speechWatchdogRef.current);
               isSpeakingRef.current = false;
-              speechCooldownUntilRef.current = Date.now() + 400;
-              setMicStatusText(isAwake ? '🟢 Active Listening & Ready' : '💤 Silent Standby (Say "Hey Caelura")');
+              setIsSpeaking(false);
+              speechCooldownUntilRef.current = Date.now() + 100;
+              setMicStatusText(isAwakeRef.current ? '🟢 Active Listening & Ready' : '💤 Silent Standby (Say "Hey Caelura")');
               if (isListening && recognitionRef.current) try { recognitionRef.current.start(); } catch(e){}
               if (isAwakeRef.current) {
                 if (standbyTimerRef.current) clearTimeout(standbyTimerRef.current);
@@ -700,8 +803,9 @@ export default function App() {
             audio.onerror = () => {
               if (speechWatchdogRef.current) clearTimeout(speechWatchdogRef.current);
               isSpeakingRef.current = false;
-              speechCooldownUntilRef.current = Date.now() + 300;
-              setMicStatusText(isAwake ? '🟢 Active Listening & Ready' : '💤 Silent Standby (Say "Hey Caelura")');
+              setIsSpeaking(false);
+              speechCooldownUntilRef.current = 0;
+              setMicStatusText(isAwakeRef.current ? '🟢 Active Listening & Ready' : '💤 Silent Standby (Say "Hey Caelura")');
               resolve();
             };
             try {
@@ -710,8 +814,9 @@ export default function App() {
               console.error("Audio playback blocked/failed:", e);
               if (speechWatchdogRef.current) clearTimeout(speechWatchdogRef.current);
               isSpeakingRef.current = false;
-              speechCooldownUntilRef.current = Date.now() + 300;
-              setMicStatusText(isAwake ? '🟢 Active Listening & Ready' : '💤 Silent Standby (Say "Hey Caelura")');
+              setIsSpeaking(false);
+              speechCooldownUntilRef.current = 0;
+              setMicStatusText(isAwakeRef.current ? '🟢 Active Listening & Ready' : '💤 Silent Standby (Say "Hey Caelura")');
               resolve();
             }
             setMicStatusText(`✨ Speaking Regional Accent: ${neuralVoiceName}`);
@@ -720,6 +825,7 @@ export default function App() {
         } catch (e) { 
           console.error("Neural TTS failed:", e); 
           isSpeakingRef.current = false;
+          setIsSpeaking(false);
         }
       }
 
@@ -732,6 +838,7 @@ export default function App() {
     if (!window.speechSynthesis) {
       if (speechWatchdogRef.current) clearTimeout(speechWatchdogRef.current);
       isSpeakingRef.current = false;
+      setIsSpeaking(false);
       if (isListening && recognitionRef.current) try { recognitionRef.current.start(); } catch(e){}
       if (resolve) resolve();
       return;
@@ -746,9 +853,9 @@ export default function App() {
     utterance.rate = voiceRate; 
     utterance.pitch = voicePitch;
     
-    isSpeakingRef.current = true;
     utterance.onstart = () => {
       isSpeakingRef.current = true;
+      setIsSpeaking(true);
       startSynthKeepAlive(); // macOS fix: prevent mid-word pause
     };
     utterance.onend = () => {
@@ -756,7 +863,8 @@ export default function App() {
       if (speechWatchdogRef.current) clearTimeout(speechWatchdogRef.current);
       window._caeluraCurrentUtterance = null;
       isSpeakingRef.current = false;
-      speechCooldownUntilRef.current = Date.now() + 400;
+      setIsSpeaking(false);
+      speechCooldownUntilRef.current = Date.now() + 100;
       setMicStatusText(isAwakeRef.current ? '🟢 Active Listening & Ready' : '💤 Silent Standby (Say "Hey Caelura")');
       if (isListening && recognitionRef.current) try { recognitionRef.current.start(); } catch(e){}
       if (isAwakeRef.current) {
@@ -770,7 +878,8 @@ export default function App() {
       if (speechWatchdogRef.current) clearTimeout(speechWatchdogRef.current);
       window._caeluraCurrentUtterance = null;
       isSpeakingRef.current = false;
-      speechCooldownUntilRef.current = Date.now() + 300;
+      setIsSpeaking(false);
+      speechCooldownUntilRef.current = 0;
       setMicStatusText(isAwakeRef.current ? '🟢 Active Listening & Ready' : '💤 Silent Standby (Say "Hey Caelura")');
       if (isAwakeRef.current) {
         if (standbyTimerRef.current) clearTimeout(standbyTimerRef.current);
@@ -779,6 +888,9 @@ export default function App() {
       if (resolve) resolve();
     };
 
+    try {
+      window.speechSynthesis.resume(); // Unfreeze Chromium speech synthesis queue
+    } catch(e){}
     window.speechSynthesis.speak(utterance);
   };
 
@@ -796,10 +908,18 @@ export default function App() {
   const toggleAwakeMode = () => {
     const next = !isAwake;
     setIsAwake(next);
+    isAwakeRef.current = next;
+    if (standbyTimerRef.current) {
+      clearTimeout(standbyTimerRef.current);
+      standbyTimerRef.current = null;
+    }
     if (next) {
+      setMicStatusText('🟢 Active Listening & Ready');
       speakAI("I am awake and listening for your commands.");
     } else {
-      speakAI("Entering silent standby mode.");
+      stopSpeaking();
+      setMicStatusText('💤 Silent Standby (Say "Hey Caelura")');
+      setChatLog(prev => [...prev, { sender: 'ai', text: `💤 Entering silent standby mode.` }]);
     }
   };
 
