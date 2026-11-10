@@ -31,7 +31,7 @@ let cachedGroqVisionModel = null;
 let cachedGroqTextModel = null;
 
 let ACTIVE_VISION_MODEL = 'qwen/qwen3.8-27b';
-let ACTIVE_TEXT_MODEL = 'qwen/qwen3.8-27b';
+let ACTIVE_TEXT_MODEL = 'llama3-8b-8192';
 let modelsResolved = false;
 
 async function autoResolveModels(apiKey = null) {
@@ -50,6 +50,7 @@ async function autoResolveModels(apiKey = null) {
     const availableModels = mData.data.map(m => m.id);
 
     // Define preference hierarchy (best to worst)
+    // Vision models strictly separated from text models to protect TPM limits!
     const preferredVision = [
       'qwen/qwen3.8-27b',
       'qwen/qwen3.6-27b',
@@ -60,7 +61,7 @@ async function autoResolveModels(apiKey = null) {
       'llama-vision-8b-instruct'
     ];
     const preferredText = [
-      'qwen/qwen3.8-27b',
+      'llama3-8b-8192',
       'openai/gpt-oss-20b',
       'openai/gpt-oss-120b'
     ];
@@ -1281,11 +1282,30 @@ If you do NOT need a tool to answer the user, simply omit the EXEC block entirel
 
       // --- HYBRID TEXT ROUTER ---
       // ATTEMPT 1: Local Ollama (zero API tokens)
-      // ATTEMPT 2: Groq Cloud fallback (lightweight 8B model)
+      // ATTEMPT 2: Groq Cloud fallback (lightweight high-TPM text model)
       // NOTE: Vision (capture_screen) ALWAYS uses Groq Qwen -- never routed through Ollama.
       if (apiProvider === 'groq' && apiKey) {
-        // Build sanitized text-only messages -- strips image_url arrays to prevent context poisoning Llama
-        const textOnlyHistory = JSON.parse(JSON.stringify(openaiHistory)).map(msg => {
+        // Construct full conversation messages array
+        const messages = [ { role: 'system', content: fullSystemPrompt }, ...openaiHistory ];
+
+        // Extract the system prompt (assuming it's always the first message)
+        const systemMessage = messages.find(m => m.role === 'system');
+
+        // Filter out the system prompt, then grab only the last 6 messages
+        let recentHistory = messages
+          .filter(m => m.role !== 'system')
+          .slice(-6);
+
+        // Ensure conversational history starts with 'user' for strict model validation (e.g. Llama/Groq role ordering)
+        if (recentHistory.length > 0 && recentHistory[0].role !== 'user') {
+          recentHistory = recentHistory.slice(1);
+        }
+
+        // Reconstruct the final pruned array to send to the API
+        const prunedMessages = systemMessage ? [systemMessage, ...recentHistory] : recentHistory;
+
+        // Apply existing image-stripping logic to prunedMessages to prevent context poisoning Llama
+        const textMessages = JSON.parse(JSON.stringify(prunedMessages)).map(msg => {
           if (Array.isArray(msg.content)) {
             const textObj = msg.content.find(c => c.type === 'text');
             msg.content = (textObj && textObj.text) ? textObj.text : ' ';
@@ -1293,7 +1313,6 @@ If you do NOT need a tool to answer the user, simply omit the EXEC block entirel
           if (!msg.content || msg.content === '') msg.content = ' ';
           return msg;
         });
-        const textMessages = [ { role: 'system', content: fullSystemPrompt }, ...textOnlyHistory ];
 
         if (!modelsResolved) await autoResolveModels(apiKey);
 
@@ -1315,11 +1334,12 @@ If you do NOT need a tool to answer the user, simply omit the EXEC block entirel
 
         } catch (localError) {
           // ATTEMPT 2: GROQ CLOUD (Resilient with Multi-Model Fallback & Output Parse Recovery)
+          // NOTE: Qwen is strictly excluded from candidateTextModels to preserve TPM for Vision!
           const candidateTextModels = Array.from(new Set([
             ACTIVE_TEXT_MODEL,
-            'qwen/qwen3.8-27b',
-            'openai/gpt-oss-120b',
-            'openai/gpt-oss-20b'
+            'llama3-8b-8192',
+            'openai/gpt-oss-20b',
+            'openai/gpt-oss-120b'
           ])).filter(Boolean);
 
           let lastGroqError = null;
@@ -1330,7 +1350,7 @@ If you do NOT need a tool to answer the user, simply omit the EXEC block entirel
               const requestBody = {
                 model: modelToTry,
                 messages: textMessages,
-                max_tokens: 4000,
+                max_tokens: 2048,
                 temperature: 0.6
               };
               if (modelToTry.includes('gpt-oss')) {
