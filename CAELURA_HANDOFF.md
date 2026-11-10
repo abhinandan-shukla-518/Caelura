@@ -91,11 +91,12 @@ User prompt arrives
   -> ATTEMPT 1: Local Ollama at http://127.0.0.1:11434/api/chat (model: llama3, stream: false)
        - Zero API tokens used
        - If offline or fails: catch error, continue
-  -> ATTEMPT 2: Groq Cloud → candidate text models [ACTIVE_TEXT_MODEL, qwen/qwen3.8-27b, gpt-oss-120b, gpt-oss-20b]
-       - max_tokens: 4000, temperature: 0.6
+  -> ATTEMPT 2: Groq Cloud → candidate text models [ACTIVE_TEXT_MODEL, llama3-8b-8192, openai/gpt-oss-20b, openai/gpt-oss-120b]
+       - max_tokens: 2048, temperature: 0.6
        - reasoning_effort: 'low' on gpt-oss models
        - rescueFailedGeneration() intercepts output_parse_failed and tool_use_failed errors to rescue intended text and [EXEC: capture_screen] commands
        - Automatic fallback across candidate models if one fails
+       - NOTE: Qwen is strictly reserved for Vision to prevent exhausting TPM limits!
   -> If all fail: return error message to UI
 ```
 
@@ -110,8 +111,10 @@ When AI outputs [EXEC: capture_screen] in its text reply:
    - Recovery pass: if aggressive stripping nukes entire reply, do literal tag word removal only
    - Fallback if still empty
 
-### Context Poisoning Prevention
-Before every text API call, message history is sanitized — all content arrays are flattened to their text portions only. This prevents vision-model image_url objects from crashing the text model on the next turn.
+### Sliding Context Window & Context Poisoning Prevention
+Before every text API call:
+1. Context Pruning: Only the system prompt (index 0) and the last 6 conversational messages are retained (`recentHistory.slice(-6)`). This prevents context bloat from triggering 429 TPM rate limits.
+2. Context Sanitization: All image_url arrays are flattened to their text portions only. This prevents vision-model image_url objects from crashing text models on subsequent turns.
 
 ### TTS Flow
 - Voice requests: isVoice: true is passed to backend, echoed back in response
@@ -124,7 +127,7 @@ Before every text API call, message history is sanitized — all content arrays 
 
 ```javascript
 let ACTIVE_VISION_MODEL = 'qwen/qwen3.8-27b';
-let ACTIVE_TEXT_MODEL = 'qwen/qwen3.8-27b';
+let ACTIVE_TEXT_MODEL = 'llama3-8b-8192'; // Auto-resolves to highest-TPM active model (e.g. openai/gpt-oss-20b)
 
 const preferredVision = [
   'qwen/qwen3.8-27b',
@@ -136,7 +139,7 @@ const preferredVision = [
   'llama-vision-8b-instruct'
 ];
 const preferredText = [
-  'qwen/qwen3.8-27b',
+  'llama3-8b-8192',
   'openai/gpt-oss-20b',
   'openai/gpt-oss-120b'
 ];
